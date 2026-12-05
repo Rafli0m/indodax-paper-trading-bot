@@ -15,8 +15,8 @@ class RiskManager:
         signal: Signal,
         realized_pnl_today: float,
     ) -> RiskDecision:
-        if not self.settings.is_paper and not self.settings.live_trading_enabled:
-            return RiskDecision(False, "live trading terkunci")
+        if not self.settings.is_paper:
+            return RiskDecision(False, "live trading belum tersedia")
 
         if signal.action != "buy":
             return RiskDecision(False, "signal bukan buy")
@@ -27,17 +27,22 @@ class RiskManager:
         if len(open_positions) >= self.settings.max_open_positions:
             return RiskDecision(False, "jumlah posisi aktif sudah maksimum")
 
-        start_balance = self.settings.starting_balance
-        max_daily_loss = start_balance * self.settings.daily_max_loss_percent / 100
-        if realized_pnl_today <= -max_daily_loss:
-            return RiskDecision(False, "batas rugi harian tercapai")
-
         balance = float(account["balance_quote"])
-        open_exposure = sum(float(position["entry_notional"]) for position in open_positions)
         unrealized = sum(float(position.get("unrealized_pnl", 0.0)) for position in open_positions)
-        equity = balance + open_exposure + unrealized
+        open_exposure = sum(
+            max(0.0, float(position["entry_notional"]) + float(position.get("unrealized_pnl", 0.0)))
+            for position in open_positions
+        )
+        equity = balance + open_exposure
         if equity <= 0:
             return RiskDecision(False, "equity tidak cukup untuk posisi baru")
+
+        effective_daily_pnl = realized_pnl_today + unrealized
+        start_of_day_equity = max(self.settings.min_position_notional, equity - effective_daily_pnl)
+        daily_loss_base = min(self.settings.starting_balance, start_of_day_equity)
+        max_daily_loss = daily_loss_base * self.settings.daily_max_loss_percent / 100
+        if effective_daily_pnl <= -max_daily_loss:
+            return RiskDecision(False, "batas rugi harian tercapai")
 
         max_total_exposure = equity * self.settings.max_total_exposure_percent / 100
         remaining_exposure = max_total_exposure - open_exposure

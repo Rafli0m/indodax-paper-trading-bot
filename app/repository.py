@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .domain import Signal, utc_now_iso
+from .domain import Signal, resolve_timezone, utc_now_iso
 
 
 class TradingRepository:
@@ -17,8 +18,16 @@ class TradingRepository:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._configure_connection()
         self.init_schema()
         self.ensure_account()
+
+    def _configure_connection(self) -> None:
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.execute("PRAGMA foreign_keys=ON")
 
     def init_schema(self) -> None:
         with self._lock, self._conn:
@@ -43,6 +52,7 @@ class TradingRepository:
                     closed_at TEXT,
                     status TEXT NOT NULL,
                     peak_price REAL NOT NULL,
+                    peak_net_pnl_percent REAL,
                     last_price REAL NOT NULL,
                     unrealized_pnl REAL NOT NULL DEFAULT 0,
                     realized_pnl REAL NOT NULL DEFAULT 0,
@@ -72,8 +82,18 @@ class TradingRepository:
                     metrics TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE INDEX IF NOT EXISTS idx_positions_status_opened
+                    ON positions(status, opened_at);
+                CREATE INDEX IF NOT EXISTS idx_trades_side_created
+                    ON trades(side, created_at);
+                CREATE INDEX IF NOT EXISTS idx_signals_created_id
+                    ON signals(created_at DESC, id DESC);
                 """
             )
+            columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(positions)").fetchall()}
+            if "peak_net_pnl_percent" not in columns:
+                self._conn.execute("ALTER TABLE positions ADD COLUMN peak_net_pnl_percent REAL")
 
     def ensure_account(self) -> None:
         now = utc_now_iso()
@@ -106,6 +126,107 @@ class TradingRepository:
                 (balance_quote, realized_delta, utc_now_iso()),
             )
 
+    def execute_buy_atomic(
+        self,
+        *,
+        symbol: str,
+        quantity: float,
+        entry_price: float,
+        entry_notional: float,
+        fee: float,
+        signal_score: float,
+        reason: str,
+    ) -> int:
+        if entry_notional <= 0 or quantity <= 0 or entry_price <= 0:
+            raise ValueError("invalid buy parameters")
+        now = utc_now_iso()
+        with self._lock, self._conn:
+            row = self._conn.execute("SELECT balance_quote FROM account WHERE id = 1").fetchone()
+            balance = float(row["balance_quote"])
+            if balance + 1e-8 < entry_notional:
+                raise ValueError("insufficient quote balance for buy")
+
+            new_balance = max(0.0, balance - entry_notional)
+            self._conn.execute(
+                """
+                UPDATE account
+                SET balance_quote = ?,
+                    updated_at = ?
+                WHERE id = 1
+                """,
+                (new_balance, now),
+            )
+            cursor = self._conn.execute(
+                """
+                INSERT INTO positions (
+                    symbol, quantity, entry_price, entry_notional, fees_paid, opened_at,
+                    status, peak_price, peak_net_pnl_percent, last_price, unrealized_pnl, hold_reason, signal_score
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 'open', ?, NULL, ?, 0, '', ?)
+                """,
+                (symbol, quantity, entry_price, entry_notional, fee, now, entry_price, entry_price, signal_score),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO trades (symbol, side, quantity, price, notional, fee, pnl, reason, created_at)
+                VALUES (?, 'buy', ?, ?, ?, ?, 0.0, ?, ?)
+                """,
+                (symbol, quantity, entry_price, entry_notional, fee, reason, now),
+            )
+            return int(cursor.lastrowid)
+
+    def execute_sell_atomic(
+        self,
+        *,
+        position_id: int,
+        symbol: str,
+        quantity: float,
+        exit_price: float,
+        net_quote: float,
+        fee: float,
+        pnl: float,
+        reason: str,
+    ) -> bool:
+        if quantity <= 0 or exit_price <= 0:
+            raise ValueError("invalid sell parameters")
+        now = utc_now_iso()
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                """
+                UPDATE positions
+                SET status = 'closed',
+                    closed_at = ?,
+                    last_price = ?,
+                    unrealized_pnl = 0,
+                    realized_pnl = ?,
+                    fees_paid = fees_paid + ?,
+                    hold_reason = ?
+                WHERE id = ? AND status = 'open'
+                """,
+                (now, exit_price, pnl, fee, reason, position_id),
+            )
+            if cursor.rowcount != 1:
+                return False
+
+            self._conn.execute(
+                """
+                UPDATE account
+                SET balance_quote = balance_quote + ?,
+                    realized_pnl = realized_pnl + ?,
+                    updated_at = ?
+                WHERE id = 1
+                """,
+                (net_quote, pnl, now),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO trades (symbol, side, quantity, price, notional, fee, pnl, reason, created_at)
+                VALUES (?, 'sell', ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (symbol, quantity, exit_price, net_quote, fee, pnl, reason, now),
+            )
+            return True
+
     def add_position(
         self,
         symbol: str,
@@ -121,9 +242,9 @@ class TradingRepository:
                 """
                 INSERT INTO positions (
                     symbol, quantity, entry_price, entry_notional, fees_paid, opened_at,
-                    status, peak_price, last_price, unrealized_pnl, hold_reason, signal_score
+                    status, peak_price, peak_net_pnl_percent, last_price, unrealized_pnl, hold_reason, signal_score
                 )
-                VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, 0, '', ?)
+                VALUES (?, ?, ?, ?, ?, ?, 'open', ?, NULL, ?, 0, '', ?)
                 """,
                 (symbol, quantity, entry_price, entry_notional, fee, now, entry_price, entry_price, signal_score),
             )
@@ -148,6 +269,7 @@ class TradingRepository:
         peak_price: float,
         unrealized_pnl: float,
         hold_reason: str,
+        peak_net_pnl_percent: float | None = None,
     ) -> None:
         with self._lock, self._conn:
             self._conn.execute(
@@ -155,11 +277,12 @@ class TradingRepository:
                 UPDATE positions
                 SET last_price = ?,
                     peak_price = ?,
+                    peak_net_pnl_percent = COALESCE(?, peak_net_pnl_percent),
                     unrealized_pnl = ?,
                     hold_reason = ?
-                WHERE id = ?
+                WHERE id = ? AND status = 'open'
                 """,
-                (last_price, peak_price, unrealized_pnl, hold_reason, position_id),
+                (last_price, peak_price, peak_net_pnl_percent, unrealized_pnl, hold_reason, position_id),
             )
 
     def close_position(
@@ -169,21 +292,23 @@ class TradingRepository:
         realized_pnl: float,
         fee: float,
         reason: str,
-    ) -> None:
+    ) -> bool:
         with self._lock, self._conn:
-            self._conn.execute(
+            cursor = self._conn.execute(
                 """
                 UPDATE positions
                 SET status = 'closed',
                     closed_at = ?,
                     last_price = ?,
+                    unrealized_pnl = 0,
                     realized_pnl = ?,
                     fees_paid = fees_paid + ?,
                     hold_reason = ?
-                WHERE id = ?
+                WHERE id = ? AND status = 'open'
                 """,
                 (utc_now_iso(), exit_price, realized_pnl, fee, reason, position_id),
             )
+            return cursor.rowcount == 1
 
     def add_trade(
         self,
@@ -222,19 +347,35 @@ class TradingRepository:
                 ),
             )
 
+    def prune_signals(self, keep_limit: int = 5000) -> int:
+        keep = max(100, int(keep_limit))
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                """
+                DELETE FROM signals
+                WHERE id NOT IN (
+                    SELECT id FROM signals ORDER BY id DESC LIMIT ?
+                )
+                """,
+                (keep,),
+            )
+            return int(cursor.rowcount or 0)
+
     def recent_trades(self, limit: int = 50) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 500))
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM trades ORDER BY created_at DESC, id DESC LIMIT ?",
-                (limit,),
+                (safe_limit,),
             ).fetchall()
             return [dict(row) for row in rows]
 
     def recent_signals(self, limit: int = 100) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 500))
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM signals ORDER BY created_at DESC, id DESC LIMIT ?",
-                (limit,),
+                (safe_limit,),
             ).fetchall()
         signals = []
         for row in rows:
@@ -244,8 +385,13 @@ class TradingRepository:
             signals.append(item)
         return signals
 
-    def trade_stats_today(self) -> dict[str, Any]:
-        day_prefix = utc_now_iso()[:10]
+    def trade_stats_today(self, tz_name: str = "Asia/Jakarta") -> dict[str, Any]:
+        tz = resolve_timezone(tz_name)
+        now_local = datetime.now(tz)
+        day_start_utc = now_local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        day_end_utc = (day_start_utc + timedelta(days=1)).isoformat()
+        day_start_iso = day_start_utc.isoformat()
+
         with self._lock:
             row = self._conn.execute(
                 """
@@ -254,9 +400,9 @@ class TradingRepository:
                     SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) AS wins,
                     SUM(pnl) AS pnl
                 FROM trades
-                WHERE side = 'sell' AND created_at LIKE ?
+                WHERE side = 'sell' AND created_at >= ? AND created_at < ?
                 """,
-                (f"{day_prefix}%",),
+                (day_start_iso, day_end_utc),
             ).fetchone()
         trades = int(row["trades"] or 0)
         wins = int(row["wins"] or 0)
@@ -268,8 +414,8 @@ class TradingRepository:
             "pnl": pnl,
         }
 
-    def realized_pnl_today(self) -> float:
-        return float(self.trade_stats_today()["pnl"])
+    def realized_pnl_today(self, tz_name: str = "Asia/Jakarta") -> float:
+        return float(self.trade_stats_today(tz_name=tz_name)["pnl"])
 
     def close(self) -> None:
         with self._lock:

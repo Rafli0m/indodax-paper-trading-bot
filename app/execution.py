@@ -45,13 +45,54 @@ class MarketFill:
 
 
 def estimate_market_buy(settings: Settings, book: OrderBook, notional: float) -> MarketFill:
-    spend = max(0.0, notional)
-    fee = spend * settings.fee_percent / 100
-    quote_budget = max(0.0, spend - fee)
+    spend = max(0.0, float(notional))
     slippage_multiplier = 1 + settings.slippage_percent / 100
-    asks = [(price * slippage_multiplier, qty) for price, qty in book.asks if price > 0 and qty > 0]
+    asks = sorted(
+        ((price * slippage_multiplier, qty) for price, qty in book.asks if price > 0 and qty > 0),
+        key=lambda level: level[0],
+    )
     reference_price = asks[0][0] if asks else 0.0
     top_level_notional = asks[0][0] * asks[0][1] if asks else 0.0
+
+    if spend <= 0 or not asks:
+        return MarketFill(
+            side="buy",
+            symbol=book.symbol,
+            requested_notional=spend,
+            requested_quantity=0.0,
+            filled_quantity=0.0,
+            gross_quote=0.0,
+            fee=0.0,
+            net_quote=0.0,
+            average_price=0.0,
+            reference_price=reference_price,
+            market_impact_percent=999.0,
+            top_level_notional=top_level_notional,
+            top_level_fill_percent=0.0,
+            levels_used=0,
+            complete=False,
+        )
+
+    fee_total = spend * settings.fee_percent / 100
+    quote_budget = max(0.0, spend - fee_total)
+    if quote_budget <= 0:
+        return MarketFill(
+            side="buy",
+            symbol=book.symbol,
+            requested_notional=spend,
+            requested_quantity=0.0,
+            filled_quantity=0.0,
+            gross_quote=0.0,
+            fee=0.0,
+            net_quote=0.0,
+            average_price=0.0,
+            reference_price=reference_price,
+            market_impact_percent=999.0,
+            top_level_notional=top_level_notional,
+            top_level_fill_percent=0.0,
+            levels_used=0,
+            complete=False,
+        )
 
     remaining_quote = quote_budget
     filled_quantity = 0.0
@@ -70,7 +111,9 @@ def estimate_market_buy(settings: Settings, book: OrderBook, notional: float) ->
         remaining_quote -= take_quote
         levels_used += 1
 
-    complete = remaining_quote <= max(quote_budget * 1e-9, 1e-8)
+    complete = filled_quantity > 0 and remaining_quote <= max(quote_budget * 1e-9, 1e-8)
+    applied_fee = fee_total if complete else (fee_total * (gross_quote / quote_budget) if quote_budget > 0 else 0.0)
+    net_quote = spend if complete else gross_quote + applied_fee
     average_price = gross_quote / filled_quantity if filled_quantity > 0 else 0.0
     market_impact = _buy_impact(reference_price, average_price)
     top_level_fill = _percent(min(quote_budget, top_level_notional), quote_budget)
@@ -82,8 +125,8 @@ def estimate_market_buy(settings: Settings, book: OrderBook, notional: float) ->
         requested_quantity=0.0,
         filled_quantity=filled_quantity,
         gross_quote=gross_quote,
-        fee=fee if complete else 0.0,
-        net_quote=spend if complete else gross_quote,
+        fee=applied_fee,
+        net_quote=net_quote,
         average_price=average_price,
         reference_price=reference_price,
         market_impact_percent=market_impact,
@@ -101,11 +144,35 @@ def estimate_market_sell(
     *,
     allow_incomplete: bool = False,
 ) -> MarketFill:
-    requested_quantity = max(0.0, quantity)
+    requested_quantity = max(0.0, float(quantity))
     slippage_multiplier = 1 - settings.slippage_percent / 100
-    bids = [(price * slippage_multiplier, qty) for price, qty in book.bids if price > 0 and qty > 0]
+    bids = sorted(
+        ((price * slippage_multiplier, qty) for price, qty in book.bids if price > 0 and qty > 0),
+        key=lambda level: level[0],
+        reverse=True,
+    )
     reference_price = bids[0][0] if bids else 0.0
     top_level_notional = bids[0][0] * bids[0][1] if bids else 0.0
+
+    if requested_quantity <= 0 or not bids:
+        return MarketFill(
+            side="sell",
+            symbol=book.symbol,
+            requested_notional=0.0,
+            requested_quantity=requested_quantity,
+            filled_quantity=0.0,
+            gross_quote=0.0,
+            fee=0.0,
+            net_quote=0.0,
+            average_price=0.0,
+            reference_price=reference_price,
+            market_impact_percent=999.0,
+            top_level_notional=top_level_notional,
+            top_level_fill_percent=0.0,
+            levels_used=0,
+            complete=False,
+            extrapolated_quantity=0.0,
+        )
 
     remaining_quantity = requested_quantity
     filled_quantity = 0.0
@@ -125,7 +192,7 @@ def estimate_market_sell(
         levels_used += 1
         last_visible_price = price
 
-    complete = remaining_quantity <= max(requested_quantity * 1e-9, 1e-12)
+    complete = filled_quantity > 0 and remaining_quantity <= max(requested_quantity * 1e-9, 1e-12)
     extrapolated_quantity = 0.0
     if not complete and allow_incomplete and last_visible_price > 0:
         penalty_multiplier = 1 - settings.thin_book_liquidation_penalty_percent / 100
@@ -139,7 +206,7 @@ def estimate_market_sell(
     net_quote = gross_quote - fee
     average_price = gross_quote / filled_quantity if filled_quantity > 0 else 0.0
     market_impact = _sell_impact(reference_price, average_price)
-    top_level_fill = _percent(min(requested_quantity, bids[0][1]) if bids else 0.0, requested_quantity)
+    top_level_fill = _percent(min(requested_quantity, bids[0][1]), requested_quantity)
 
     return MarketFill(
         side="sell",

@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 from .config import Settings
-from .domain import Signal
+from .domain import Candle, OrderBook, Signal, Ticker, utc_now_iso
 from .exchange import MarketDataClient
 from .execution import estimate_market_buy
 from .paper import PaperBroker
@@ -14,6 +15,9 @@ from .risk import RiskManager
 from .strategy import MarketSelector, ScalpingStrategy
 
 logger = logging.getLogger(__name__)
+
+_HOLD_SIGNAL_THROTTLE_SECONDS = 300.0
+_SCAN_CONCURRENCY = 5
 
 
 class TradingBot:
@@ -30,29 +34,34 @@ class TradingBot:
         self.strategy = ScalpingStrategy(settings)
         self.risk = RiskManager(settings)
         self.broker = PaperBroker(settings, repository)
+        self._lifecycle_lock = asyncio.Lock()
         self._task: asyncio.Task | None = None
+        self._last_hold_logged: dict[int, tuple[str, float]] = {}
         self.running = False
         self.last_cycle_at: str | None = None
         self.last_error: str | None = None
 
     async def start(self) -> dict[str, Any]:
-        if self.running:
+        async with self._lifecycle_lock:
+            if self.running and self._task and not self._task.done():
+                return self.state()
+            self.running = True
+            self.last_error = None
+            self._task = asyncio.create_task(self._run(), name="trading-bot-loop")
             return self.state()
-        self.running = True
-        self.last_error = None
-        self._task = asyncio.create_task(self._run(), name="trading-bot-loop")
-        return self.state()
 
     async def stop(self) -> dict[str, Any]:
-        self.running = False
-        if self._task and not self._task.done():
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-        self._task = None
-        return self.state()
+        async with self._lifecycle_lock:
+            self.running = False
+            task = self._task
+            self._task = None
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            return self.state()
 
     def state(self) -> dict[str, Any]:
         return {
@@ -77,28 +86,66 @@ class TradingBot:
                 await asyncio.sleep(min(self.settings.scan_interval_seconds, 10))
 
     async def run_once(self) -> None:
-        from .domain import utc_now_iso
+        candle_limit = max(30, self.settings.correlation_lookback + 1)
+        candles_cache: dict[str, list[Candle]] = {}
+        cycle_errors: list[str] = []
 
-        await self._manage_open_positions()
-        await self._scan_for_entries()
+        await self._manage_open_positions(candles_cache, candle_limit, cycle_errors)
+        await self._scan_for_entries(candles_cache, candle_limit, cycle_errors)
+        self.repository.prune_signals(self.settings.signal_retention_limit)
+
         self.last_cycle_at = utc_now_iso()
+        self.last_error = cycle_errors[-1] if cycle_errors else None
 
-    async def _manage_open_positions(self) -> None:
+    async def _fetch_candles(
+        self,
+        symbol: str,
+        limit: int,
+        cache: dict[str, list[Candle]] | None = None,
+    ) -> list[Candle]:
+        if cache is not None and symbol in cache and len(cache[symbol]) >= limit:
+            return cache[symbol][-limit:]
+
+        if hasattr(self.market_data, "get_candles"):
+            candles = await self.market_data.get_candles(symbol, limit=limit)
+        else:
+            closes = await self.market_data.get_closes(symbol, limit=limit)
+            candles = [Candle(timestamp=idx * 60, close=close) for idx, close in enumerate(closes)]
+
+        if cache is not None:
+            cache[symbol] = candles
+        return candles
+
+    async def _manage_open_positions(
+        self,
+        candles_cache: dict[str, list[Candle]],
+        candle_limit: int,
+        cycle_errors: list[str],
+    ) -> None:
         positions = self.repository.get_open_positions()
+        active_ids = {int(pos["id"]) for pos in positions}
+        for stale_id in list(self._last_hold_logged):
+            if stale_id not in active_ids:
+                self._last_hold_logged.pop(stale_id, None)
+
         for position in positions:
+            position_id = int(position["id"])
+            symbol = str(position["symbol"])
             try:
-                book = await self.market_data.get_order_book(position["symbol"])
-                closes = await self.market_data.get_closes(position["symbol"])
+                book = await self.market_data.get_order_book(symbol)
+                candles = await self._fetch_candles(symbol, candle_limit, candles_cache)
+                closes = [candle.close for candle in candles]
                 decision = self.strategy.exit_signal(position, book, closes)
                 self.broker.mark_position(position, book, decision.reason)
 
                 if decision.action == "sell":
-                    refreshed = self.repository.get_position(int(position["id"]))
+                    refreshed = self.repository.get_position(position_id)
                     if refreshed and refreshed["status"] == "open":
                         self.broker.sell_market(refreshed, book, decision.reason)
+                        self._last_hold_logged.pop(position_id, None)
                         self.repository.add_signal(
                             Signal(
-                                symbol=position["symbol"],
+                                symbol=symbol,
                                 action="sell",
                                 score=100,
                                 reasons=[decision.reason],
@@ -106,48 +153,93 @@ class TradingBot:
                             )
                         )
                 else:
-                    self.repository.add_signal(
-                        Signal(
-                            symbol=position["symbol"],
-                            action="hold",
-                            score=50,
-                            reasons=[decision.reason],
-                            metrics=decision.metrics,
-                        )
-                    )
+                    self._log_hold_signal_throttled(position_id, symbol, decision.reason, decision.metrics)
             except Exception as exc:
-                self.last_error = f"{position['symbol']}: {exc}"
-                logger.exception("Position management failed for %s", position["symbol"])
+                cycle_errors.append(f"{symbol}: {exc}")
+                logger.exception("Position management failed for %s", symbol)
 
-    async def _scan_for_entries(self) -> None:
+    def _log_hold_signal_throttled(
+        self,
+        position_id: int,
+        symbol: str,
+        reason: str,
+        metrics: dict[str, Any],
+    ) -> None:
+        now = time.monotonic()
+        previous = self._last_hold_logged.get(position_id)
+        if previous is not None and previous[0] == reason and (now - previous[1]) < _HOLD_SIGNAL_THROTTLE_SECONDS:
+            return
+        self._last_hold_logged[position_id] = (reason, now)
+        self.repository.add_signal(
+            Signal(
+                symbol=symbol,
+                action="hold",
+                score=50,
+                reasons=[reason],
+                metrics=metrics,
+            )
+        )
+
+    async def _scan_for_entries(
+        self,
+        candles_cache: dict[str, list[Candle]],
+        candle_limit: int,
+        cycle_errors: list[str],
+    ) -> None:
         open_positions = self.repository.get_open_positions()
         if len(open_positions) >= self.settings.max_open_positions:
             return
 
         tickers = await self.market_data.get_tickers()
-        candidates = self.selector.select(tickers)
+        open_symbols = {str(position["symbol"]) for position in open_positions}
+        candidates = [ticker for ticker in self.selector.select(tickers) if ticker.symbol not in open_symbols]
+        if not candidates:
+            return
 
-        for ticker in candidates:
+        semaphore = asyncio.Semaphore(_SCAN_CONCURRENCY)
+
+        async def evaluate(ticker: Ticker) -> tuple[Ticker, OrderBook, list[Candle], Signal] | None:
+            async with semaphore:
+                try:
+                    book, candles = await asyncio.gather(
+                        self.market_data.get_order_book(ticker.symbol),
+                        self._fetch_candles(ticker.symbol, candle_limit, candles_cache),
+                    )
+                    closes = [candle.close for candle in candles]
+                    signal = self.strategy.entry_signal(ticker, book, closes)
+                    return ticker, book, candles, signal
+                except Exception as exc:
+                    cycle_errors.append(f"{ticker.symbol}: {exc}")
+                    logger.exception("Entry scan failed for %s", ticker.symbol)
+                    return None
+
+        evaluated = await asyncio.gather(*(evaluate(ticker) for ticker in candidates))
+
+        buy_candidates: list[tuple[Ticker, OrderBook, list[Candle], Signal]] = []
+        for item in evaluated:
+            if item is None:
+                continue
+            _, _, _, signal = item
+            if signal.action == "buy":
+                buy_candidates.append(item)
+            else:
+                self.repository.add_signal(signal)
+
+        buy_candidates.sort(key=lambda item: item[3].score, reverse=True)
+
+        for ticker, book, candles, signal in buy_candidates:
             open_positions = self.repository.get_open_positions()
             if len(open_positions) >= self.settings.max_open_positions:
                 return
+            if any(str(pos["symbol"]) == ticker.symbol for pos in open_positions):
+                continue
 
             try:
-                book = await self.market_data.get_order_book(ticker.symbol)
-                closes = await self.market_data.get_closes(
-                    ticker.symbol,
-                    limit=max(30, self.settings.correlation_lookback + 1),
-                )
-                signal = self.strategy.entry_signal(ticker, book, closes)
-                self.repository.add_signal(signal)
-
-                if signal.action != "buy":
-                    continue
-
                 correlation_allowed, correlation_reason, correlation_metrics = await self._correlation_allows_entry(
                     ticker.symbol,
-                    closes,
+                    candles,
                     open_positions,
+                    candles_cache=candles_cache,
                 )
                 if not correlation_allowed:
                     self.repository.add_signal(
@@ -166,7 +258,7 @@ class TradingBot:
                     account,
                     open_positions,
                     signal,
-                    self.repository.realized_pnl_today(),
+                    self.repository.realized_pnl_today(self.settings.daily_timezone),
                 )
                 if not decision.allowed:
                     self.repository.add_signal(
@@ -195,9 +287,18 @@ class TradingBot:
                     continue
 
                 self.broker.buy_market(signal, book, decision.notional, fill)
+                self.repository.add_signal(
+                    Signal(
+                        symbol=signal.symbol,
+                        action="buy",
+                        score=signal.score,
+                        reasons=signal.reasons,
+                        metrics={**signal.metrics, **correlation_metrics, **fill.metrics("market_buy")},
+                    )
+                )
             except Exception as exc:
-                self.last_error = f"{ticker.symbol}: {exc}"
-                logger.exception("Entry scan failed for %s", ticker.symbol)
+                cycle_errors.append(f"{ticker.symbol}: {exc}")
+                logger.exception("Entry execution failed for %s", ticker.symbol)
 
     def _market_buy_allows_entry(self, fill) -> tuple[bool, str]:
         if not fill.complete:
@@ -220,38 +321,43 @@ class TradingBot:
     async def _correlation_allows_entry(
         self,
         symbol: str,
-        candidate_closes: list[float],
+        candidate_series: list[Candle] | list[float],
         open_positions: list[dict],
+        *,
+        candles_cache: dict[str, list[Candle]] | None = None,
     ) -> tuple[bool, str, dict[str, Any]]:
         if not open_positions:
             return True, "tidak ada posisi pembanding korelasi", {"max_entry_correlation": 0.0}
 
-        candidate_returns = self._price_returns(candidate_closes)
-        if candidate_returns is None:
+        candidate_candles = self._normalize_candles(candidate_series)
+        min_sample_size = max(5, self.settings.correlation_lookback // 2)
+        if len(candidate_candles) < min_sample_size + 1:
             return False, "data korelasi kandidat kurang", {"correlation_blocked": True}
 
+        candle_limit = max(30, self.settings.correlation_lookback + 1)
         correlations: dict[str, float] = {}
+        skipped_sparse: list[str] = []
         max_symbol = ""
         max_correlation = -1.0
+
         for position in open_positions:
             other_symbol = str(position["symbol"])
-            other_closes = await self.market_data.get_closes(
-                other_symbol,
-                limit=max(30, self.settings.correlation_lookback + 1),
-            )
-            other_returns = self._price_returns(other_closes)
-            if other_returns is None:
-                return False, f"data korelasi {other_symbol} kurang", {"correlation_blocked": True}
+            if other_symbol == symbol:
+                continue
 
-            sample_size = min(len(candidate_returns), len(other_returns))
-            min_sample_size = max(5, self.settings.correlation_lookback // 2)
-            if sample_size < min_sample_size:
-                return False, "data korelasi kurang", {"correlation_blocked": True}
+            other_candles = await self._fetch_candles(other_symbol, candle_limit, candles_cache)
+            aligned = self._aligned_returns(candidate_candles, other_candles)
+            if aligned is None or len(aligned[0]) < min_sample_size:
+                skipped_sparse.append(other_symbol)
+                logger.warning(
+                    "Insufficient aligned candles for correlation between %s and %s",
+                    symbol,
+                    other_symbol,
+                )
+                continue
 
-            correlation = self._pearson(
-                candidate_returns[-sample_size:],
-                other_returns[-sample_size:],
-            )
+            left_returns, right_returns = aligned
+            correlation = self._pearson(left_returns, right_returns)
             correlations[other_symbol] = correlation
             if correlation > max_correlation:
                 max_correlation = correlation
@@ -259,11 +365,12 @@ class TradingBot:
 
         metrics: dict[str, Any] = {
             "correlation_blocked": False,
-            "max_entry_correlation": max_correlation,
+            "max_entry_correlation": max_correlation if correlations else 0.0,
             "max_correlation_symbol": max_symbol,
             "correlations": correlations,
+            "correlation_skipped_symbols": skipped_sparse,
         }
-        if max_correlation > self.settings.max_entry_correlation:
+        if correlations and max_correlation > self.settings.max_entry_correlation:
             metrics["correlation_blocked"] = True
             return (
                 False,
@@ -273,16 +380,36 @@ class TradingBot:
 
         return True, "korelasi harga aman", metrics
 
-    def _price_returns(self, closes: list[float]) -> list[float] | None:
-        if len(closes) < self.settings.correlation_lookback + 1:
+    def _normalize_candles(self, series: list[Candle] | list[float]) -> list[Candle]:
+        if not series:
+            return []
+        if isinstance(series[0], Candle):
+            return list(series)  # type: ignore[arg-type]
+        return [Candle(timestamp=idx * 60, close=float(value)) for idx, value in enumerate(series)]  # type: ignore[arg-type]
+
+    def _aligned_returns(
+        self,
+        left: list[Candle],
+        right: list[Candle],
+    ) -> tuple[list[float], list[float]] | None:
+        left_by_ts = {c.timestamp: c.close for c in left if c.close > 0}
+        right_by_ts = {c.timestamp: c.close for c in right if c.close > 0}
+        common_ts = sorted(set(left_by_ts).intersection(right_by_ts))
+        window_ts = common_ts[-(self.settings.correlation_lookback + 1) :]
+        if len(window_ts) < 2:
             return None
-        window = closes[-(self.settings.correlation_lookback + 1) :]
-        returns: list[float] = []
-        for previous, current in zip(window, window[1:]):
-            if previous <= 0:
-                return None
-            returns.append((current - previous) / previous)
-        return returns
+
+        left_returns: list[float] = []
+        right_returns: list[float] = []
+        for prev_ts, curr_ts in zip(window_ts, window_ts[1:]):
+            l_prev, l_curr = left_by_ts[prev_ts], left_by_ts[curr_ts]
+            r_prev, r_curr = right_by_ts[prev_ts], right_by_ts[curr_ts]
+            if l_prev <= 0 or r_prev <= 0:
+                continue
+            left_returns.append((l_curr - l_prev) / l_prev)
+            right_returns.append((r_curr - r_prev) / r_prev)
+
+        return left_returns, right_returns
 
     def _pearson(self, left: list[float], right: list[float]) -> float:
         if len(left) != len(right) or not left:
