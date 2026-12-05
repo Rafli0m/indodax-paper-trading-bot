@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Trading Bot Dashboard</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">Indodax IDR Paper Bot</p>
+          <h1>Trading Dashboard</h1>
+        </div>
+        <div class="actions">
+          <button id="startBtn" class="primary" type="button">Start</button>
+          <button id="stopBtn" class="secondary" type="button">Stop</button>
+        </div>
+      </header>
+
+      <section class="summary-grid" aria-label="Ringkasan akun">
+        <article class="metric">
+          <span>Mode</span>
+          <strong id="mode">-</strong>
+        </article>
+        <article class="metric">
+          <span>Balance</span>
+          <strong id="balance">-</strong>
+        </article>
+        <article class="metric">
+          <span>Equity</span>
+          <strong id="equity">-</strong>
+        </article>
+        <article class="metric">
+          <span>PnL Hari Ini</span>
+          <strong id="dailyPnl">-</strong>
+        </article>
+        <article class="metric">
+          <span>Win Rate</span>
+          <strong id="winRate">-</strong>
+        </article>
+        <article class="metric">
+          <span>Status</span>
+          <strong id="botStatus">-</strong>
+        </article>
+      </section>
+
+      <section class="content-grid">
+        <section class="panel">
+          <div class="panel-head">
+            <h2>Posisi Aktif</h2>
+            <span id="positionCount" class="pill">0</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Symbol</th>
+                  <th>Qty</th>
+                  <th>Entry</th>
+                  <th>Last</th>
+                  <th>PnL</th>
+                  <th>Alasan</th>
+                </tr>
+              </thead>
+              <tbody id="positionsBody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2>Sinyal Terbaru</h2>
+            <span id="signalCount" class="pill">0</span>
+          </div>
+          <div id="signalsList" class="feed"></div>
+        </section>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Trade History</h2>
+          <span id="tradeCount" class="pill">0</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Waktu</th>
+                <th>Symbol</th>
+                <th>Side</th>
+                <th>Price</th>
+                <th>Notional</th>
+                <th>PnL</th>
+                <th>Reason</th>
+              </tr>
+            </thead>
+            <tbody id="tradesBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <p id="error" class="error" role="status"></p>
+    </main>
+
+    <script src="/static/app.js"></script>
+  </body>
+</html>
