@@ -20,7 +20,15 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 logger = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-_ALLOWED_STATIC_FILES = {"app.js", "styles.css"}
+_ALLOWED_STATIC_FILES = {
+    "app.js",
+    "styles.css",
+    "assets/brand-logo.jpg",
+    "assets/hero-visual.jpg",
+    "assets/empty-radar.jpg",
+    "assets/favicon.svg",
+    "assets/icons.svg",
+}
 
 
 def create_app(
@@ -78,7 +86,7 @@ def create_app(
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault(
             "Content-Security-Policy",
-            "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'self'",
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'",
         )
         return response
 
@@ -119,11 +127,15 @@ def create_app(
     async def dashboard() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 
-    @application.get("/static/{filename}", dependencies=[Depends(require_dashboard_auth)])
-    async def static_asset(filename: str) -> FileResponse:
-        if filename not in _ALLOWED_STATIC_FILES:
+    @application.get("/static/{asset_path:path}", dependencies=[Depends(require_dashboard_auth)])
+    async def static_asset(asset_path: str) -> FileResponse:
+        normalized = asset_path.replace("\\", "/").lstrip("/")
+        if normalized not in _ALLOWED_STATIC_FILES:
             raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail="Asset not found")
-        return FileResponse(STATIC_DIR / filename)
+        target = (STATIC_DIR / normalized).resolve()
+        if not target.is_file() or STATIC_DIR.resolve() not in target.parents:
+            raise HTTPException(status_code=http_status.HTTP_404_NOT_FOUND, detail="Asset not found")
+        return FileResponse(target)
 
     @application.get("/api/status", dependencies=[Depends(require_dashboard_auth)])
     async def status(request: Request) -> dict:

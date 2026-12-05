@@ -58,7 +58,15 @@ def test_dashboard_auth_protects_routes_static_docs_and_handles_unicode():
             assert ok_res.headers["X-Frame-Options"] == "DENY"
             assert ok_res.headers["X-Content-Type-Options"] == "nosniff"
             assert client.get("/static/app.js", headers=auth).status_code == 200
+            assert client.get("/static/styles.css", headers=auth).status_code == 200
+            assert client.get("/static/assets/brand-logo.jpg", headers=auth).status_code == 200
+            assert client.get("/static/assets/hero-visual.jpg", headers=auth).status_code == 200
+            assert client.get("/static/assets/empty-radar.jpg", headers=auth).status_code == 200
+            assert client.get("/static/assets/favicon.svg", headers=auth).status_code == 200
+            assert client.get("/static/assets/icons.svg", headers=auth).status_code == 200
+            assert client.get("/static/assets/brand-logo.jpg").status_code == 401
             assert client.get("/static/index.html", headers=auth).status_code == 404
+            assert client.get("/static/../config.py", headers=auth).status_code == 404
 
 
 def test_api_enforces_csrf_header_and_query_limit_bounds():

@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b141a"/>
+      <stop offset="100%" stop-color="#070b0f"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="10" y1="54" x2="54" y2="10" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="55%" stop-color="#14b8a6"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="url(#bg)"/>
+  <path d="M32 7L53 19.2V44.8L32 57L11 44.8V19.2L32 7Z" stroke="url(#accent)" stroke-width="2.5" fill="#0f2326" fill-opacity="0.65"/>
+  <rect x="20" y="34" width="5.5" height="11" rx="2" fill="#10b981"/>
+  <rect x="29.2" y="26" width="5.5" height="19" rx="2" fill="#14b8a6"/>
+  <rect x="38.5" y="19" width="5.5" height="26" rx="2" fill="#22d3ee"/>
+  <path d="M19 29L29 21L35 25L45 15" stroke="#a7f3d0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M40 15H45V20" stroke="#a7f3d0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

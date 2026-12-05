@@ -1,67 +1,264 @@
 <!doctype html>
-<html lang="id">
+<html lang="id" data-theme="dark">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Trading Bot Dashboard</title>
+    <title>Indodax IDR Paper Bot · Trading Terminal</title>
+    <link rel="icon" type="image/svg+xml" href="/static/assets/favicon.svg" />
     <link rel="stylesheet" href="/static/styles.css" />
   </head>
   <body>
-    <main class="shell">
+    <div class="ambient-glow" aria-hidden="true"></div>
+
+    <div class="shell">
       <header class="topbar">
-        <div>
-          <p class="eyebrow">Indodax IDR Paper Bot</p>
-          <h1>Trading Dashboard</h1>
+        <div class="brand">
+          <div class="brand-logo-wrap">
+            <img
+              class="brand-logo"
+              src="/static/assets/brand-logo.jpg"
+              alt="Indodax IDR Paper Bot Emblem"
+              width="46"
+              height="46"
+            />
+          </div>
+          <div class="brand-text">
+            <div class="brand-meta">
+              <span class="eyebrow">Indodax IDR · Scalping Engine</span>
+              <span id="modeBadge" class="badge badge-mode">PAPER</span>
+              <span id="exchangeBadge" class="badge badge-exchange">INDODAX</span>
+            </div>
+            <h1>Trading Command Desk</h1>
+          </div>
         </div>
-        <div class="actions">
-          <button id="startBtn" class="primary" type="button">Start</button>
-          <button id="stopBtn" class="secondary" type="button">Stop</button>
+
+        <div class="topbar-controls">
+          <div class="sync-pill" title="Status sinkronisasi data terbaru">
+            <span id="liveDot" class="live-dot stopped"></span>
+            <span id="liveLabel">STOPPED</span>
+            <span class="sync-sep">·</span>
+            <span id="lastSync" class="sync-time">--:--:--</span>
+          </div>
+
+          <button id="refreshBtn" class="icon-btn" type="button" title="Refresh sekarang" aria-label="Refresh">
+            <svg class="icon" aria-hidden="true"><use href="/static/assets/icons.svg#icon-refresh"></use></svg>
+          </button>
+
+          <button id="themeBtn" class="icon-btn" type="button" title="Ganti tema gelap/terang" aria-label="Ganti tema">
+            <svg id="themeIcon" class="icon" aria-hidden="true"><use href="/static/assets/icons.svg#icon-sun"></use></svg>
+          </button>
+
+          <div class="bot-actions">
+            <button id="startBtn" class="btn btn-primary" type="button">
+              <svg class="icon icon-sm" aria-hidden="true"><use href="/static/assets/icons.svg#icon-play"></use></svg>
+              <span>Start Bot</span>
+            </button>
+            <button id="stopBtn" class="btn btn-danger" type="button" disabled>
+              <svg class="icon icon-sm" aria-hidden="true"><use href="/static/assets/icons.svg#icon-stop"></use></svg>
+              <span>Stop</span>
+            </button>
+          </div>
         </div>
       </header>
 
-      <section class="summary-grid" aria-label="Ringkasan akun">
-        <article class="metric">
-          <span>Mode</span>
-          <strong id="mode">-</strong>
+      <div id="errorBanner" class="alert-banner hidden" role="status" aria-live="polite">
+        <svg class="icon icon-sm" aria-hidden="true"><use href="/static/assets/icons.svg#icon-alert"></use></svg>
+        <span id="errorText"></span>
+      </div>
+
+      <section class="hero-card" aria-label="Ringkasan Portofolio">
+        <img
+          class="hero-bg"
+          src="/static/assets/hero-visual.jpg"
+          alt=""
+          aria-hidden="true"
+        />
+        <div class="hero-scrim" aria-hidden="true"></div>
+
+        <div class="hero-grid">
+          <div class="hero-main">
+            <div class="hero-kicker">
+              <svg class="icon icon-xs" aria-hidden="true"><use href="/static/assets/icons.svg#icon-shield"></use></svg>
+              <span>Portfolio Equity · Mark-to-Market</span>
+            </div>
+
+            <div class="hero-equity-row">
+              <strong id="heroEquity" class="hero-equity">-</strong>
+              <span id="heroUnrealizedBadge" class="delta-pill neutral">0 IDR</span>
+            </div>
+
+            <div class="hero-substats">
+              <div class="hero-substat">
+                <span>Realized Total</span>
+                <strong id="heroRealized">-</strong>
+              </div>
+              <div class="hero-substat">
+                <span>Last Cycle</span>
+                <strong id="lastCycle">-</strong>
+              </div>
+              <div class="hero-substat">
+                <span>Scan Interval</span>
+                <strong id="scanInterval">-</strong>
+              </div>
+            </div>
+
+            <div class="allocation-block">
+              <div class="allocation-head">
+                <span>Alokasi Modal</span>
+                <span id="allocationSummary" class="mono">Cash 100% · Exposure 0%</span>
+              </div>
+              <svg id="allocationSvg" class="allocation-svg" viewBox="0 0 1000 18" preserveAspectRatio="none" aria-label="Alokasi modal">
+                <rect x="0" y="3" width="1000" height="12" rx="6" class="alloc-track"></rect>
+                <rect id="allocCashBar" x="0" y="3" width="1000" height="12" rx="6" class="alloc-cash"></rect>
+                <rect id="allocExpBar" x="0" y="3" width="0" height="12" rx="6" class="alloc-exp"></rect>
+                <line id="allocLimitMark" x1="350" y1="0" x2="350" y2="18" class="alloc-limit-mark"></line>
+              </svg>
+              <div class="allocation-legend">
+                <span><i class="dot dot-exp"></i>Exposure Aktif</span>
+                <span><i class="dot dot-cash"></i>Cash Tersedia</span>
+                <span><i class="dot dot-limit"></i><span>Batas Max Exposure (<b id="maxExpLabel">35%</b>)</span></span>
+              </div>
+            </div>
+          </div>
+
+          <aside class="hero-spark-card" aria-label="Kurva Equity Live">
+            <div class="spark-head">
+              <div>
+                <span class="spark-title">Live Equity Pulse</span>
+                <p id="sparkSubtitle" class="spark-sub">Snapshot realtime sesi ini</p>
+              </div>
+              <span id="sparkRange" class="spark-badge mono">-</span>
+            </div>
+            <div id="sparkChartWrap" class="spark-chart-wrap">
+              <svg id="sparkSvg" class="spark-svg" viewBox="0 0 320 108" preserveAspectRatio="none" aria-hidden="true"></svg>
+            </div>
+            <div class="spark-foot mono">
+              <span id="sparkMin">Low: -</span>
+              <span id="sparkMax">High: -</span>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <section class="kpi-grid" aria-label="Metrik Utama">
+        <article class="kpi-card">
+          <div class="kpi-top">
+            <span class="kpi-label">Available Cash</span>
+            <span class="kpi-icon kpi-emerald">
+              <svg class="icon icon-sm" aria-hidden="true"><use href="/static/assets/icons.svg#icon-wallet"></use></svg>
+            </span>
+          </div>
+          <strong id="balance" class="kpi-value mono">-</strong>
+          <span id="balanceMeta" class="kpi-sub">Reserve min 20%</span>
         </article>
-        <article class="metric">
-          <span>Balance</span>
-          <strong id="balance">-</strong>
+
+        <article class="kpi-card">
+          <div class="kpi-top">
+            <span class="kpi-label">Unrealized PnL</span>
+            <span class="kpi-icon kpi-cyan">
+              <svg class="icon icon-sm" aria-hidden="true"><use href="/static/assets/icons.svg#icon-equity"></use></svg>
+            </span>
+          </div>
+          <strong id="unrealizedPnl" class="kpi-value mono">-</strong>
+          <span id="unrealizedMeta" class="kpi-sub">Estimasi net market sell</span>
         </article>
-        <article class="metric">
-          <span>Equity</span>
-          <strong id="equity">-</strong>
+
+        <article class="kpi-card">
+          <div class="kpi-top">
+            <span class="kpi-label">PnL Hari Ini</span>
+            <span class="kpi-icon kpi-amber">
+              <svg class="icon icon-sm" aria-hidden="true"><use href="/static/assets/icons.svg#icon-pnl"></use></svg>
+            </span>
+          </div>
+          <strong id="dailyPnl" class="kpi-value mono">-</strong>
+          <span id="dailyPnlMeta" class="kpi-sub">Zona waktu WIB</span>
         </article>
-        <article class="metric">
-          <span>PnL Hari Ini</span>
-          <strong id="dailyPnl">-</strong>
+
+        <article class="kpi-card kpi-card-ring">
+          <div class="kpi-ring-content">
+            <div class="kpi-top">
+              <span class="kpi-label">Win Rate Hari Ini</span>
+              <span class="kpi-icon kpi-violet">
+                <svg class="icon icon-sm" aria-hidden="true"><use href="/static/assets/icons.svg#icon-trophy"></use></svg>
+              </span>
+            </div>
+            <strong id="winRate" class="kpi-value mono">0.0%</strong>
+            <span id="winRateMeta" class="kpi-sub">0 win / 0 trade</span>
+          </div>
+          <svg class="donut-svg" viewBox="0 0 44 44" aria-hidden="true">
+            <circle cx="22" cy="22" r="17" class="donut-track"></circle>
+            <circle id="winRateArc" cx="22" cy="22" r="17" class="donut-fill" stroke-dasharray="106.81" stroke-dashoffset="106.81"></circle>
+          </svg>
         </article>
-        <article class="metric">
-          <span>Win Rate</span>
-          <strong id="winRate">-</strong>
+
+        <article class="kpi-card">
+          <div class="kpi-top">
+            <span class="kpi-label">Slot &amp; Exposure</span>
+            <span class="kpi-icon kpi-blue">
+              <svg class="icon icon-sm" aria-hidden="true"><use href="/static/assets/icons.svg#icon-layers"></use></svg>
+            </span>
+          </div>
+          <strong id="slotUsage" class="kpi-value mono">0 / 4</strong>
+          <span id="exposureMeta" class="kpi-sub">Exposure 0.0% / 35%</span>
         </article>
-        <article class="metric">
-          <span>Status</span>
-          <strong id="botStatus">-</strong>
+
+        <article class="kpi-card">
+          <div class="kpi-top">
+            <span class="kpi-label">Bot Engine</span>
+            <span class="kpi-icon kpi-teal">
+              <svg class="icon icon-sm" aria-hidden="true"><use href="/static/assets/icons.svg#icon-cpu"></use></svg>
+            </span>
+          </div>
+          <strong id="botStatus" class="kpi-value">STOPPED</strong>
+          <span id="engineMeta" class="kpi-sub">Mode paper aman</span>
         </article>
       </section>
 
-      <section class="content-grid">
-        <section class="panel">
+      <section class="guardrails-bar" aria-label="Guardrail Strategi &amp; Risiko">
+        <div class="guardrails-title">
+          <svg class="icon icon-xs" aria-hidden="true"><use href="/static/assets/icons.svg#icon-bolt"></use></svg>
+          <span>Active Guardrails</span>
+        </div>
+        <div id="guardrailsList" class="guardrails-chips"></div>
+      </section>
+
+      <section class="workspace-grid">
+        <section class="panel panel-positions">
           <div class="panel-head">
-            <h2>Posisi Aktif</h2>
+            <div class="panel-title">
+              <span class="panel-icon">
+                <svg class="icon icon-sm" aria-hidden="true"><use href="/static/assets/icons.svg#icon-layers"></use></svg>
+              </span>
+              <div>
+                <h2>Posisi Aktif</h2>
+                <p class="panel-sub">Monitoring net profit, peak trailing &amp; proteksi stop-loss</p>
+              </div>
+            </div>
             <span id="positionCount" class="pill">0</span>
           </div>
-          <div class="table-wrap">
+
+          <div id="positionsEmpty" class="empty-showcase hidden">
+            <div class="empty-art-frame">
+              <img
+                src="/static/assets/empty-radar.jpg"
+                alt="Radar pemindai likuiditas"
+                width="136"
+                height="136"
+              />
+            </div>
+            <h3>Belum Ada Posisi Aktif</h3>
+            <p>Bot siap memindai pair IDR likuid dengan spread ketat, imbalance positif, dan korelasi terjaga.</p>
+          </div>
+
+          <div id="positionsTableWrap" class="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Symbol</th>
-                  <th>Qty</th>
-                  <th>Entry</th>
-                  <th>Last</th>
-                  <th>PnL</th>
-                  <th>Alasan</th>
+                  <th>Pair</th>
+                  <th>Qty &amp; Modal</th>
+                  <th>Entry / Last</th>
+                  <th>Net PnL &amp; Target</th>
+                  <th>Status / Alasan</th>
                 </tr>
               </thead>
               <tbody id="positionsBody"></tbody>
@@ -69,30 +266,71 @@
           </div>
         </section>
 
-        <section class="panel">
+        <section class="panel panel-signals">
           <div class="panel-head">
-            <h2>Sinyal Terbaru</h2>
+            <div class="panel-title">
+              <span class="panel-icon">
+                <svg class="icon icon-sm" aria-hidden="true"><use href="/static/assets/icons.svg#icon-radar"></use></svg>
+              </span>
+              <div>
+                <h2>Sinyal Terbaru</h2>
+                <p class="panel-sub">Skor kualitas market &amp; keputusan scanner</p>
+              </div>
+            </div>
             <span id="signalCount" class="pill">0</span>
           </div>
+
+          <div id="signalFilters" class="filter-bar" role="tablist" aria-label="Filter sinyal">
+            <button type="button" class="filter-chip active" data-signal-filter="all">All</button>
+            <button type="button" class="filter-chip" data-signal-filter="buy">Buy</button>
+            <button type="button" class="filter-chip" data-signal-filter="sell">Sell</button>
+            <button type="button" class="filter-chip" data-signal-filter="hold">Hold</button>
+            <button type="button" class="filter-chip" data-signal-filter="watch">Watch</button>
+            <button type="button" class="filter-chip" data-signal-filter="avoid">Avoid</button>
+          </div>
+
           <div id="signalsList" class="feed"></div>
         </section>
       </section>
 
-      <section class="panel">
-        <div class="panel-head">
-          <h2>Trade History</h2>
-          <span id="tradeCount" class="pill">0</span>
+      <section class="panel panel-trades">
+        <div class="panel-head panel-head-wrap">
+          <div class="panel-title">
+            <span class="panel-icon">
+              <svg class="icon icon-sm" aria-hidden="true"><use href="/static/assets/icons.svg#icon-history"></use></svg>
+            </span>
+            <div>
+              <h2>Trade Execution History</h2>
+              <p class="panel-sub">Riwayat order paper market buy &amp; sell beserta fee</p>
+            </div>
+          </div>
+
+          <div class="panel-tools">
+            <div class="search-box">
+              <svg class="icon icon-xs" aria-hidden="true"><use href="/static/assets/icons.svg#icon-search"></use></svg>
+              <input id="tradeSearch" type="search" placeholder="Cari symbol..." autocomplete="off" />
+            </div>
+            <div id="tradeSideFilters" class="segmented" role="tablist" aria-label="Filter sisi trade">
+              <button type="button" class="seg-btn active" data-side-filter="all">All</button>
+              <button type="button" class="seg-btn" data-side-filter="buy">Buy</button>
+              <button type="button" class="seg-btn" data-side-filter="sell">Sell</button>
+            </div>
+            <span id="tradeCount" class="pill">0</span>
+          </div>
         </div>
+
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
                 <th>Waktu</th>
-                <th>Symbol</th>
+                <th>Pair</th>
                 <th>Side</th>
                 <th>Price</th>
+                <th>Qty</th>
                 <th>Notional</th>
-                <th>PnL</th>
+                <th>Fee</th>
+                <th>Realized PnL</th>
                 <th>Reason</th>
               </tr>
             </thead>
@@ -101,8 +339,11 @@
         </div>
       </section>
 
-      <p id="error" class="error" role="status"></p>
-    </main>
+      <footer class="footer">
+        <span>Indodax IDR Paper Bot · Simulasi Paper Trading (Live Trading Terkunci)</span>
+        <span id="footerTz" class="mono">Timezone: Asia/Jakarta</span>
+      </footer>
+    </div>
 
     <script src="/static/app.js"></script>
   </body>
